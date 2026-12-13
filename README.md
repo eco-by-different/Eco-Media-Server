@@ -18,7 +18,7 @@ The `.exe` binary is generated, which some sensitive antivirus engines, includin
 The underlying PowerShell script is clean. If your system blocks the `.exe`, you can safely run the raw `Eco Media Server.ps1` script instead.
 
 ## Key Features
-* **Single-file Architecture:** No installation, no registry bloat, and a tiny footprint of just ~66 KB.
+* **Single-file Architecture:** No installation, no registry bloat, and a tiny footprint of just ~38 KB.
 * **Drag & Drop Interface:** Simply drop your video, audio, or image files directly into the window.
 * **Instant Streaming:** Smart TVs, mobile devices, and media players (like VLC) on the same Wi-Fi/LAN network will automatically discover the server and start streaming instantly.
 * **No Admin Rights Needed:** Runs completely in user mode. No UAC elevation or complex Windows Firewall rule tweaks required.
