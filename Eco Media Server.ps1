@@ -123,6 +123,7 @@ public sealed class EcoDlnaServerScan : IDisposable {
         Log("MEDIA ADDED  " + System.IO.Path.GetFileName(path));
     }
     public void Remove(string id) { lock(sync) items.RemoveAll(x => x.Id == id); }
+    public void Clear() { lock(sync) items.Clear(); }
     public EmsItem[] Snapshot() { lock(sync) return items.ToArray(); }
     public string[] DrainLogs() { var a=new List<string>(); string s; while(logs.TryDequeue(out s)) a.Add(s); return a.ToArray(); }
     void Log(string s) { logs.Enqueue(DateTime.Now.ToString("HH:mm:ss") + "  " + s); }
@@ -212,11 +213,12 @@ public sealed class EcoDlnaServerScan : IDisposable {
             else if(p=="/connection/control" && method=="POST") ConnectionControl(c);
             else if((p=="/content/event" || p=="/connection/event") && (method=="SUBSCRIBE" || method=="UNSUBSCRIBE")) Event(c);
             else if(p.StartsWith("/media/") && (method=="GET" || method=="HEAD")) Media(c,p.Substring(7));
-            else { c.Response.StatusCode=404;c.Response.ContentLength64=0;c.Response.Close(); }
+            else Fail(c,404);
         } catch(Exception ex) { try { SoapFault(c,501,"Action Failed"); } catch{} Log("HTTP ERROR  "+ex.Message); }
     }
     string Action(SimpleHttpContext c) { string a; if(!c.Request.Headers.TryGetValue("SOAPACTION",out a))return "";a=a.Trim().Trim('"');int k=a.LastIndexOf('#');return k>=0?a.Substring(k+1):a; }
     void Empty(SimpleHttpContext c) { c.Response.ContentLength64=0;c.Response.Close(); }
+    void Fail(SimpleHttpContext c,int code) { c.Response.StatusCode=code;Empty(c); }
     void Event(SimpleHttpContext c) {
         if(c.Request.HttpMethod.Equals("UNSUBSCRIBE",StringComparison.OrdinalIgnoreCase)){Empty(c);return;}
         string sid;if(!c.Request.Headers.TryGetValue("SID",out sid))sid="uuid:"+Guid.NewGuid().ToString();
@@ -235,6 +237,9 @@ public sealed class EcoDlnaServerScan : IDisposable {
     string SoapValue(string body,string name) { if(String.IsNullOrEmpty(body))return "";string a="<"+name+">",z="</"+name+">";int i=body.IndexOf(a,StringComparison.OrdinalIgnoreCase);if(i<0)return "";i+=a.Length;int j=body.IndexOf(z,i,StringComparison.OrdinalIgnoreCase);return j<0?"":body.Substring(i,j-i); }
     string DlnaClass(string mime) { if(mime.StartsWith("audio/"))return "object.item.audioItem.musicTrack";if(mime.StartsWith("image/"))return "object.item.imageItem.photo";return "object.item.videoItem"; }
     static bool IsOp11Format(string mime) { return mime=="video/mp4"||mime=="video/x-matroska"||mime=="video/x-msvideo"||mime=="video/quicktime"; }
+    const string DlnaFlags="DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+    static readonly string[] ProtocolMimes={"video/mp4","video/x-matroska","video/x-msvideo","video/mpeg","video/quicktime","audio/mpeg","audio/flac","audio/wav","image/jpeg","image/png"};
+    static string DlnaOp(string mime) { return IsOp11Format(mime)?"11":"01"; }
 
     // SOAP actions for ContentDirectory and ConnectionManager.
     void ContentControl(SimpleHttpContext c) {
@@ -257,28 +262,28 @@ public sealed class EcoDlnaServerScan : IDisposable {
         bool metadata=SoapValue(c.Request.Body,"BrowseFlag").Equals("BrowseMetadata",StringComparison.OrdinalIgnoreCase);int first=0,count=0;Int32.TryParse(SoapValue(c.Request.Body,"StartingIndex"),out first);Int32.TryParse(SoapValue(c.Request.Body,"RequestedCount"),out count);
         EmsItem[] all=Snapshot();IEnumerable<EmsItem> q=all.Skip(first);if(count>0)q=q.Take(count);EmsItem[] selected=q.ToArray();var sb=new StringBuilder();
         if(metadata)sb.Append("<container id=\"0\" parentID=\"-1\" restricted=\"1\" searchable=\"0\" childCount=\"").Append(all.Length).Append("\"><dc:title>Eco Media Server</dc:title><upnp:class>object.container.storageFolder</upnp:class></container>");
-        else foreach(EmsItem x in selected){string t=SecurityElement.Escape(x.Title),u="http://"+Address+"/media/"+x.Id,op=IsOp11Format(x.Mime)?"11":"01";sb.Append("<item id=\"").Append(x.Id).Append("\" parentID=\"0\" restricted=\"1\"><dc:title>").Append(t).Append("</dc:title><upnp:class>").Append(DlnaClass(x.Mime)).Append("</upnp:class><res protocolInfo=\"http-get:*:").Append(x.Mime).Append(":DLNA.ORG_OP=").Append(op).Append(";DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\" size=\"").Append(x.Length).Append("\">").Append(u).Append("</res></item>");}
+        else foreach(EmsItem x in selected){string t=SecurityElement.Escape(x.Title),u="http://"+Address+"/media/"+x.Id,op=DlnaOp(x.Mime);sb.Append("<item id=\"").Append(x.Id).Append("\" parentID=\"0\" restricted=\"1\"><dc:title>").Append(t).Append("</dc:title><upnp:class>").Append(DlnaClass(x.Mime)).Append("</upnp:class><res protocolInfo=\"http-get:*:").Append(x.Mime).Append(":DLNA.ORG_OP=").Append(op).Append(";").Append(DlnaFlags).Append("\" size=\"").Append(x.Length).Append("\">").Append(u).Append("</res></item>");}
         int returned=metadata?1:selected.Length,total=metadata?1:all.Length;string didl="<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns:sec=\"http://www.sec.co.kr/\">"+sb+"</DIDL-Lite>";
         string body="<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:BrowseResponse xmlns:u=\"urn:schemas-upnp-org:service:ContentDirectory:1\"><Result>"+SecurityElement.Escape(didl)+"</Result><NumberReturned>"+returned+"</NumberReturned><TotalMatches>"+total+"</TotalMatches><UpdateID>1</UpdateID></u:BrowseResponse></s:Body></s:Envelope>";Xml(c,body);Log("CATALOG "+(metadata?"METADATA":"CHILDREN")+" ITEMS="+returned);
     }
     void ProtocolInfo(SimpleHttpContext c) {
-        string source=String.Join(",",new[]{"video/mp4","video/x-matroska","video/x-msvideo","video/mpeg","video/quicktime","audio/mpeg","audio/flac","audio/wav","image/jpeg","image/png"}.Select(x=>"http-get:*:"+x+":DLNA.ORG_OP="+(IsOp11Format(x)?"11":"01")+";DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"));
+        string source=String.Join(",",ProtocolMimes.Select(x=>"http-get:*:"+x+":DLNA.ORG_OP="+DlnaOp(x)+";"+DlnaFlags));
         Soap(c,"ConnectionManager","GetProtocolInfo","<Source>"+SecurityElement.Escape(source)+"</Source><Sink></Sink>");
     }
     void Media(SimpleHttpContext c,string id) {
-        EmsItem x; lock(sync) x=items.FirstOrDefault(z=>z.Id==id); if(x==null || !File.Exists(x.Path)){c.Response.StatusCode=404;c.Response.ContentLength64=0;c.Response.Close();return;}
+        EmsItem x; lock(sync) x=items.FirstOrDefault(z=>z.Id==id); if(x==null || !File.Exists(x.Path)){Fail(c,404);return;}
         long start=0,end=x.Length-1; string r=(c.Request.Headers.ContainsKey("Range") ? c.Request.Headers["Range"] : null);
         if(!String.IsNullOrEmpty(r) && r.StartsWith("bytes=",StringComparison.OrdinalIgnoreCase)) {
             var q=r.Substring(6).Split('-'); long parsed=0;
             bool valid=q.Length==2 && q[0].Length>0 && long.TryParse(q[0],out parsed) && parsed>=0 && parsed<x.Length;
             if(valid){start=parsed;if(q[1].Length>0){valid=long.TryParse(q[1],out parsed) && parsed>=start;if(valid)end=Math.Min(parsed,x.Length-1);}}
-            if(!valid){c.Response.StatusCode=416;c.Response.Headers["Content-Range"]="bytes */"+x.Length;c.Response.ContentLength64=0;c.Response.Close();return;}
+            if(!valid){c.Response.Headers["Content-Range"]="bytes */"+x.Length;Fail(c,416);return;}
             c.Response.StatusCode=206;c.Response.Headers["Content-Range"]="bytes "+start+"-"+end+"/"+x.Length;
         }
         c.Response.ContentType=x.Mime;c.Response.Headers["Accept-Ranges"]="bytes";
         if(IsOp11Format(x.Mime)){
             c.Response.Headers["transferMode.dlna.org"]="Streaming";
-            c.Response.Headers["contentFeatures.dlna.org"]="DLNA.ORG_OP=11;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+            c.Response.Headers["contentFeatures.dlna.org"]="DLNA.ORG_OP=11;"+DlnaFlags;
         }
         c.Response.ContentLength64=end-start+1;
         if(c.Request.HttpMethod!="HEAD") using(var f=new FileStream(x.Path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite)){ f.Position=start; byte[] b=new byte[1024*256]; long left=end-start+1; while(left>0){int n=f.Read(b,0,(int)Math.Min(b.Length,left));if(n<=0)break;c.Response.OutputStream.Write(b,0,n);left-=n;}}
@@ -318,7 +323,6 @@ public sealed class EcoDlnaServerScan : IDisposable {
     void NotifyLoop() {
         int cycle=0; while(Running){ try { foreach(var t in SsdpTypes()) NotifyOne("ssdp:alive",t); }catch(Exception ex){Log("NOTIFY ERROR  "+ex.Message);} int seconds=cycle<2?2:60;cycle++;for(int i=0;i<seconds && Running;i++)Thread.Sleep(1000); }
     }
-    void Notify(string nts) { foreach(var t in SsdpTypes()) NotifyOne(nts,t); }
     void NotifyOne(string nts,string nt) {
         string m="NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: http://"+Address+"/device.xml\r\nNT: "+nt+"\r\nNTS: "+nts+"\r\nSERVER: Windows/10.0 UPnP/1.0 DLNADOC/1.50 EcoMediaServer/"+Version+"\r\nUSN: "+Usn(nt)+"\r\nBOOTID.UPNP.ORG: 1\r\nCONFIGID.UPNP.ORG: 1\r\n\r\n";
         byte[] b=Encoding.ASCII.GetBytes(m);
@@ -326,7 +330,7 @@ public sealed class EcoDlnaServerScan : IDisposable {
     }
     // File extension to HTTP media type mapping.
     static string Mime(string e) { switch(e.ToLowerInvariant()){case ".mp4":case ".m4v":return "video/mp4";case ".mov":return "video/quicktime";case ".mkv":return "video/x-matroska";case ".avi":return "video/x-msvideo";case ".mpg":case ".mpeg":case ".ts":case ".m2ts":return "video/mpeg";case ".mp3":return "audio/mpeg";case ".flac":return "audio/flac";case ".wav":return "audio/wav";case ".jpg":case ".jpeg":return "image/jpeg";case ".png":return "image/png";default:return "application/octet-stream";} }
-    public void Dispose(){ Running=false; try{Notify("ssdp:byebye");}catch{} try{http.Stop();}catch{} try{ssdp.Close();}catch{} Log("SERVER STOPPED"); }
+    public void Dispose(){ Running=false; try{foreach(var t in SsdpTypes()) NotifyOne("ssdp:byebye",t);}catch{} try{http.Stop();}catch{} try{ssdp.Close();}catch{} Log("SERVER STOPPED"); }
 }
 '@
 # Compile the embedded server engine before loading the WPF window.
@@ -395,12 +399,14 @@ if ($null -eq $server) {
 function Format-Bytes([long]$n) { if($n -ge 1GB){'{0:N1} GB' -f ($n/1GB)} elseif($n -ge 1MB){'{0:N1} MB' -f ($n/1MB)} elseif($n -ge 1KB){'{0:N1} KB' -f ($n/1KB)} else{"$n B"} }
 function Refresh-List {
     $MediaList.Items.Clear()
-    foreach($i in $server.Snapshot()) {$type=if($i.Mime.StartsWith('video/')){'VIDEO'}elseif($i.Mime.StartsWith('audio/')){'AUDIO'}elseif($i.Mime.StartsWith('image/')){'IMAGE'}else{'OTHER'};[void]$MediaList.Items.Add([pscustomobject]@{Id=$i.Id;Name=[IO.Path]::GetFileName($i.Path);Type=$type;Size=(Format-Bytes $i.Length);SizeBytes=[long]$i.Length;Path=$i.Path})}
+    foreach($i in $server.Snapshot()) {$type=@{video='VIDEO';audio='AUDIO';image='IMAGE'}[$i.Mime.Split('/')[0]];if(!$type){$type='OTHER'};[void]$MediaList.Items.Add([pscustomobject]@{Id=$i.Id;Name=[IO.Path]::GetFileName($i.Path);Type=$type;Size=(Format-Bytes $i.Length);SizeBytes=[long]$i.Length;Path=$i.Path})}
     $ItemsHeader.Text="SHARED MEDIA ( $($server.ItemCount) )";$SizeHeader.Text="TOTAL: $(Format-Bytes $server.TotalBytes)";$CountText.Text="$($server.ItemCount) ($(Format-Bytes $server.TotalBytes))"
 }
+$MediaExt='mkv','mp4','m4v','avi','mov','mpg','mpeg','ts','m2ts','mp3','flac','wav','jpg','jpeg','png'
+$MediaRx='^\.('+($MediaExt -join '|')+')$'
 function Add-Path([string]$p) {
     if([IO.File]::Exists($p)){ $server.Add($p) }
-    elseif([IO.Directory]::Exists($p)){ Get-ChildItem -LiteralPath $p -File -Recurse -ErrorAction SilentlyContinue | Where-Object Extension -match '^\.(mkv|mp4|m4v|avi|mov|mpg|mpeg|ts|m2ts|mp3|flac|wav|jpg|jpeg|png)$' | ForEach-Object {$server.Add($_.FullName)} }
+    elseif([IO.Directory]::Exists($p)){ Get-ChildItem -LiteralPath $p -File -Recurse -ErrorAction SilentlyContinue | Where-Object Extension -match $MediaRx | ForEach-Object {$server.Add($_.FullName)} }
 }
 
 # Start the server and display its address when startup succeeds.
@@ -419,13 +425,13 @@ if ($null -ne $AddressText -and $server.Running) {
 # Wire window controls, file selection, drag-and-drop, and media-list actions.
 $TitleBar.Add_MouseLeftButtonDown({ if($_.ClickCount -eq 2){if($window.WindowState -eq 'Maximized'){$window.WindowState='Normal'}else{$window.WindowState='Maximized'}}else{$window.DragMove()} })
 $MinButton.Add_Click({$window.WindowState='Minimized'}); $CloseButton.Add_Click({$window.Close()})
-$BrowseButton.Add_Click({ $d=New-Object Microsoft.Win32.OpenFileDialog; $d.Multiselect=$true; $d.Filter='Media files|*.mkv;*.mp4;*.m4v;*.avi;*.mov;*.mpg;*.mpeg;*.ts;*.m2ts;*.mp3;*.flac;*.wav;*.jpg;*.jpeg;*.png|All files|*.*'; if($d.ShowDialog()){$d.FileNames|%{Add-Path $_};Refresh-List} })
+$BrowseButton.Add_Click({ $d=New-Object Microsoft.Win32.OpenFileDialog; $d.Multiselect=$true; $d.Filter='Media files|'+(($MediaExt|%{"*.$_"}) -join ';')+'|All files|*.*'; if($d.ShowDialog()){$d.FileNames|%{Add-Path $_};Refresh-List} })
 $window.Add_DragOver({$_.Effects='Copy';$_.Handled=$true;$DropZone.Background='#CC12302B'})
 $window.Add_DragLeave({$DropZone.Background='#97101D1F'})
 $window.Add_Drop({$DropZone.Background='#97101D1F'; if($_.Data.GetDataPresent([Windows.DataFormats]::FileDrop)){foreach($p in $_.Data.GetData([Windows.DataFormats]::FileDrop)){Add-Path $p};Refresh-List}})
 $MediaList.AddHandler([Windows.Controls.Button]::ClickEvent,[Windows.RoutedEventHandler]{param($sender,$e);$button=$e.OriginalSource;if($button -is [Windows.Controls.Button] -and $button.Tag){$server.Remove([string]$button.Tag);Refresh-List;$e.Handled=$true}})
 $MediaList.Add_KeyDown({if($_.Key -eq [Windows.Input.Key]::Delete){$ids=@($MediaList.SelectedItems|ForEach-Object{$_.Id});foreach($id in $ids){$server.Remove([string]$id)};if($ids.Count){Refresh-List};$_.Handled=$true}})
-$ClearButton.Add_Click({if($server.ItemCount -eq 0){return};$answer=[System.Windows.MessageBox]::Show("Stop sharing all $($server.ItemCount) items?`n`nFiles on disk will not be deleted.",'Eco Media Server',[System.Windows.MessageBoxButton]::YesNo,[System.Windows.MessageBoxImage]::Question);if($answer -eq [System.Windows.MessageBoxResult]::Yes){foreach($i in $server.Snapshot()){$server.Remove($i.Id)};Refresh-List}})
+$ClearButton.Add_Click({if($server.ItemCount -eq 0){return};$answer=[System.Windows.MessageBox]::Show("Stop sharing all $($server.ItemCount) items?`n`nFiles on disk will not be deleted.",'Eco Media Server',[System.Windows.MessageBoxButton]::YesNo,[System.Windows.MessageBoxImage]::Question);if($answer -eq [System.Windows.MessageBoxResult]::Yes){$server.Clear();Refresh-List}})
 # Refresh the footer log periodically and stop background services on window close.
 $timer=New-Object Windows.Threading.DispatcherTimer; $timer.Interval=[TimeSpan]::FromMilliseconds(700); $timer.Add_Tick({$l=$server.DrainLogs();if($l.Count){$FooterText.Text='■  '+$l[-1]}});$timer.Start()
 $window.Add_Closing({$timer.Stop();$server.Dispose()})
